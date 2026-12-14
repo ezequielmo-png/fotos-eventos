@@ -84,9 +84,9 @@
     <div class="step"><div class="num" id="n1">1</div><h2>Cargar fotos</h2></div>
     <div class="drop" id="drop" tabindex="0" role="button">
       <strong>Tocá para elegir fotos o arrastralas acá</strong>
-      <span>JPG, PNG, HEIC de iPhone o capturas de pantalla · podés cargar varias a la vez</span>
+      <span>JPG, PNG, HEIC de iPhone, RAW de cámara (ARW de Sony y otros) o capturas · podés cargar varias a la vez</span>
     </div>
-    <input type="file" id="file" accept="image/*,.heic,.heif" multiple hidden>
+    <input type="file" id="file" accept="image/*,.heic,.heif,.arw,.ARW,.dng,.cr2,.cr3,.nef,.raf,.orf,.rw2" multiple hidden>
     <div class="grid" id="grid"></div>
     <div id="photoStatus"></div>
   </section>
@@ -391,17 +391,74 @@ async function heicToJpeg(file){
   return new File([out], file.name.replace(/\.(heic|heif)$/i, '') + '.jpg', { type: 'image/jpeg', lastModified: file.lastModified });
 }
 
+// --- RAW de cámara (ARW de Sony, y también DNG/CR2/CR3/NEF/RAF/ORF/RW2) con LibRaw (local, sin subir nada)
+const RAW_RE = /\.(arw|srf|sr2|dng|cr2|cr3|nef|nrw|raf|orf|rw2|pef)$/i;
+function isRaw(file){ return RAW_RE.test(file.name); }
+let LibRawMod = null;
+async function getLibRaw(){
+  if(!LibRawMod) LibRawMod = import('./libraw/index.js').then(m => m.default).catch(e => { LibRawMod = null; throw e; });
+  return LibRawMod;
+}
+function canvasJpeg(c){ return new Promise((res, rej)=> c.toBlob(b => b ? res(b) : rej(new Error('toBlob')), 'image/jpeg', 0.93)); }
+async function rotateBlob(blob, flip){
+  // flip de LibRaw: 3 = 180°, 5 = 90° antihorario, 6 = 90° horario
+  if(![3,5,6].includes(flip)) return blob;
+  const img = await createImageBitmap(blob);
+  const c = document.createElement('canvas'); const swap = flip !== 3;
+  c.width = swap ? img.height : img.width; c.height = swap ? img.width : img.height;
+  const ctx = c.getContext('2d');
+  ctx.translate(c.width/2, c.height/2);
+  ctx.rotate(flip===3 ? Math.PI : flip===6 ? Math.PI/2 : -Math.PI/2);
+  ctx.drawImage(img, -img.width/2, -img.height/2);
+  img.close && img.close();
+  const out = await canvasJpeg(c); c.width = c.height = 0; return out;
+}
+async function rawToJpeg(file){
+  const LibRaw = await getLibRaw();
+  const raw = new LibRaw();
+  try{
+    // halfSize: la mitad de resolución (≈6 MP en una cámara de 24 MP) → rápido y sin quedarse sin memoria en el celular
+    await raw.open(new Uint8Array(await file.arrayBuffer()), { halfSize: true, useCameraWb: true, outputBps: 8, outputColor: 1 });
+    let blob = null;
+    try{
+      const im = await raw.imageData();
+      if(im && im.data && im.width && im.height){
+        const { width:w, height:h, colors } = im; const src = im.data;
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        const ctx = c.getContext('2d'); const id = ctx.createImageData(w, h); const d = id.data;
+        for(let i=0, j=0; i<w*h; i++, j+=colors){ const k=i*4; d[k]=src[j]; d[k+1]=src[colors>1?j+1:j]; d[k+2]=src[colors>2?j+2:j]; d[k+3]=255; }
+        ctx.putImageData(id, 0, 0);
+        blob = await canvasJpeg(c); c.width = c.height = 0;
+      }
+    }catch(e){ blob = null; }
+    if(!blob){
+      // Plan B: la vista previa JPEG que la cámara guarda dentro del RAW
+      const t = await raw.thumbnailData();
+      if(!t || t.format !== 'jpeg' || !t.data) throw new Error('raw');
+      const meta = await raw.metadata().catch(()=>({}));
+      blob = await rotateBlob(new Blob([t.data], { type:'image/jpeg' }), meta && meta.flip);
+    }
+    return new File([blob], file.name.replace(RAW_RE, '') + '.jpg', { type:'image/jpeg', lastModified: file.lastModified });
+  } finally { try{ raw.dispose(); }catch(e){} }
+}
+
 let adding = false;
 async function addFiles(list){
-  const files = [...list].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|heic|heif|webp)$/i.test(f.name));
+  const files = [...list].filter(f => f.type.startsWith('image/') || /\.(jpe?g|png|heic|heif|webp)$/i.test(f.name) || isRaw(f));
   if(!files.length || adding) return;
   adding = true; $('btnGo').disabled = true; $('btnStrip').disabled = true;
-  let heicCount = 0, heicFail = 0;
+  let heicCount = 0, heicFail = 0, rawCount = 0, rawFail = 0;
   for(let k=0;k<files.length;k++){
     let f = files[k];
     const meta = await sniffMeta(f);
-    const item = { id: Math.random().toString(36).slice(2), file: f, meta, heic: false, bad: false };
-    if(await isHeic(f)){
+    const item = { id: Math.random().toString(36).slice(2), file: f, meta, heic: false, raw: false, bad: false };
+    if(isRaw(f)){
+      item.raw = true; rawCount++;
+      setStatus('photoStatus','info', `Procesando RAW de cámara (${esc(f.name)})… ${k+1} de ${files.length}. Cada archivo puede tardar unos segundos.`);
+      try{ item.file = await rawToJpeg(f); }
+      catch(e){ item.bad = true; rawFail++; }
+    }
+    else if(await isHeic(f)){
       item.heic = true; heicCount++;
       if(!(await decodesNatively(f))){
         setStatus('photoStatus','info', `Convirtiendo fotos de iPhone (HEIC)… ${k+1} de ${files.length}. Puede tardar unos segundos por foto.`);
@@ -415,14 +472,17 @@ async function addFiles(list){
   adding = false;
   state.stripped = false; state.results = [];
   renderGrid(); refresh(); renderPreview();
-  if(heicFail) setStatus('photoStatus','err', `${heicFail} foto${heicFail>1?'s':''} HEIC no se ${heicFail>1?'pudieron':'pudo'} convertir en este navegador (marcadas en rojo). Probá abrir la página desde el iPhone con Safari o quitalas y cargalas de nuevo.`);
+  if(rawFail) setStatus('photoStatus','err', `${rawFail} archivo${rawFail>1?'s':''} RAW no se ${rawFail>1?'pudieron':'pudo'} leer (marcados en rojo). Puede ser un formato de cámara muy nuevo: probá exportarlos como JPG desde la cámara o el programa de edición.`);
+  else if(heicFail) setStatus('photoStatus','err', `${heicFail} foto${heicFail>1?'s':''} HEIC no se ${heicFail>1?'pudieron':'pudo'} convertir en este navegador (marcadas en rojo). Probá abrir la página desde el iPhone con Safari o quitalas y cargalas de nuevo.`);
+  else if(rawCount && heicCount) toast(`${rawCount} RAW y ${heicCount} HEIC listos`);
+  else if(rawCount) toast(`${rawCount} archivo${rawCount>1?'s':''} RAW listo${rawCount>1?'s':''}`);
   else if(heicCount) toast(`${heicCount} foto${heicCount>1?'s':''} de iPhone (HEIC) lista${heicCount>1?'s':''}`);
 }
 function renderGrid(){
   const g = $('grid'); g.innerHTML = '';
   state.items.forEach((it, i)=>{
     const d = document.createElement('div'); d.className='th';
-    d.innerHTML = `<img alt="" src="${it.url}"><span class="n">${i+1}</span><button class="x" title="Quitar">×</button>${it.bad?'<span class="tag" style="background:var(--err)">no se pudo leer</span>':it.heic?'<span class="tag" style="background:#3b6fb6">HEIC ✓</span>':it.meta.exif?'<span class="tag">metadata</span>':''}`;
+    d.innerHTML = `<img alt="" src="${it.url}"><span class="n">${i+1}</span><button class="x" title="Quitar">×</button>${it.bad?'<span class="tag" style="background:var(--err)">no se pudo leer</span>':it.raw?'<span class="tag" style="background:#6b4fb6">RAW ✓</span>':it.heic?'<span class="tag" style="background:#3b6fb6">HEIC ✓</span>':it.meta.exif?'<span class="tag">metadata</span>':''}`;
     d.querySelector('img').onerror = function(){ this.remove(); d.insertAdjacentHTML('afterbegin','<div class="nodec">Sin vista previa</div>'); };
     d.querySelector('.x').onclick = ()=>{ URL.revokeObjectURL(it.url); state.items.splice(i,1); state.stripped=false; renderGrid(); refresh(); renderPreview(); };
     g.appendChild(d);
